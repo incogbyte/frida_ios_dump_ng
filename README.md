@@ -37,14 +37,14 @@ Pull a decrypted IPA from a jailbroken device and extract `.ipa` files from jail
 
 ```bash
 python3 extract.py -h                                                                                                                                           
-usage: extract.py [-h] [-f SPAWN] [--pid PID] [-o OUTPUT] [--app-data] [--metadata] [--diff IPA1 IPA2] [--no-resume] [-U] [-H HOST] [-P PORT] [-u USERNAME] [-p PASSWORD] [--workers WORKERS] [-v] [-q]
+usage: extract.py [-h] [-f SPAWN] [--pid PID] [-o OUTPUT] [--app-data] [--metadata] [--diff IPA1 IPA2] [--no-resume] [--pause PAUSE] [-U] [-H HOST] [-P PORT] [-u USERNAME] [-p PASSWORD] [--workers WORKERS] [-v] [-q]
                   [--log-file LOG_FILE]
                   [target]
 
 Extract a decrypted IPA from a jailbroken iOS device using Frida.
 
 positional arguments:
-  target               App name/bundle id for a running app (when -f/--pid is not used)
+  target               App name/bundle id to extract (attach if running, otherwise spawn)
 
 options:
   -h, --help           show this help message and exit
@@ -55,6 +55,7 @@ options:
   --metadata           Show app metadata (Info.plist, entitlements) after extraction
   --diff IPA1 IPA2     Compare two IPA files and show differences
   --no-resume          Do not resume a spawned process (useful for crashy apps)
+  --pause PAUSE        Keep a spawned app suspended for up to 20 seconds before resume
   -U                   Use USB device
   -H HOST              SSH host for the device
   -P PORT              SSH port (default 22)
@@ -78,6 +79,7 @@ Transfer: Frida RPC
 2) Maps (com.apple.Maps) pid=5181
 3) App Store (com.apple.AppStore) pid=5195
 4) Safari (com.apple.mobilesafari) pid=3048
+5) WhatsApp (net.whatsapp.WhatsApp) pid=- [installed]
 Select an app to extract: 
 
 ```
@@ -89,6 +91,8 @@ Select an app to extract:
 python3 extract.py <app.bundle.name>
 ```
 
+If the app is not running, the tool now spawns it automatically after selection or name resolution.
+
 ### Other Commands
 
 #### 1. Metadata Analysis (`--metadata`)
@@ -98,6 +102,13 @@ Displays detailed app information including permissions, URL schemes, and all en
 python3 extract.py -U -f com.apple.mobilenotes --metadata
 ```
 *Output includes: Info.plist details, minimum iOS version, and a full list of entitlements.*
+
+#### 1.1 Spawn Pause (`--pause`)
+For spawned apps, the tool now keeps the process suspended long enough to dump the decrypted binary safely first. After that, `--pause` adds an extra delay before the app is resumed. This is useful when the app exits quickly because of RASP or jailbreak detection.
+
+```bash
+python3 extract.py -U --pause 10 com.fsnetwork.ingressosimples
+```
 
 #### 2. Full Data Extraction (`--app-data`)
 Extracts the IPA **and** the app's data container (Documents, Library, etc.). Useful for forensic analysis or backups.
@@ -149,6 +160,7 @@ python3 extract.py -U -f com.example.app -vv --log-file dump.log
 | `--diff <f1> <f2>` | Compare two IPA files |
 | `--workers <n>` | Number of download threads (default: 4) |
 | `--no-resume` | Keep app suspended (avoids anti-jailbreak checks) |
+| `--pause <seconds>` | Delay resume of a spawned app by 0 to 20 seconds |
 
 ## Troubleshooting
 

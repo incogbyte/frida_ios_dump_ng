@@ -6,6 +6,7 @@ Frida agent, and calling RPC methods to extract app data.
 
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -14,6 +15,14 @@ import frida
 from .log import get_logger
 
 log = get_logger(__name__)
+
+
+@dataclass
+class AppInfo:
+    """Simple app record used for merged application listings."""
+    identifier: str
+    name: str
+    pid: int = 0
 
 
 class FridaDumper:
@@ -74,6 +83,14 @@ class FridaDumper:
         self._pid = pid
         return pid
 
+    def resume(self, pid: Optional[int] = None) -> None:
+        """Resume a spawned process."""
+        target_pid = pid or self._pid
+        if target_pid is None:
+            raise RuntimeError("No spawned process available to resume.")
+        self._device.resume(target_pid)
+        log.debug(f"Resumed process {target_pid}")
+
     def _attach_with_retries(
         self,
         target: int,
@@ -92,13 +109,17 @@ class FridaDumper:
                 if timeout is None:
                     self._session = self._device.attach(target)
                 else:
-                    cancellable = frida.Cancellable()
-                    timer = threading.Timer(timeout, cancellable.cancel)
-                    timer.start()
                     try:
-                        self._session = self._device.attach(target, cancellable=cancellable)
-                    finally:
-                        timer.cancel()
+                        cancellable = frida.Cancellable()
+                        timer = threading.Timer(timeout, cancellable.cancel)
+                        timer.start()
+                        try:
+                            self._session = self._device.attach(target, cancellable=cancellable)
+                        finally:
+                            timer.cancel()
+                    except (AttributeError, TypeError):
+                        log.debug("Frida binding does not support cancellable attach; retrying without timeout")
+                        self._session = self._device.attach(target)
                 
                 self._load_agent()
                 log.debug(f"Successfully attached to PID {target}")
@@ -177,6 +198,30 @@ class FridaDumper:
         path = self._script.exports.getsandboxpath()
         log.debug(f"Sandbox path: {path}")
         return path
+
+    def get_temp_path(self) -> Optional[str]:
+        """Get a writable temporary directory for the current process."""
+        path = self._script.exports.gettemppath()
+        log.debug(f"Temporary path: {path}")
+        return path
+
+    def list_installed_apps(self) -> List[AppInfo]:
+        """List installed applications through LSApplicationWorkspace."""
+        raw_apps = self._script.exports.listinstalledapps()
+        apps: List[AppInfo] = []
+        for raw_app in raw_apps:
+            identifier = raw_app.get("identifier")
+            if not identifier:
+                continue
+            apps.append(
+                AppInfo(
+                    identifier=identifier,
+                    name=raw_app.get("name") or identifier,
+                    pid=0,
+                )
+            )
+        log.debug(f"LSApplicationWorkspace returned {len(apps)} apps")
+        return apps
 
     def list_files(self, root_path: str) -> Dict[str, List[str]]:
         """List files and directories under a path.

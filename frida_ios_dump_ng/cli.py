@@ -7,16 +7,18 @@ decrypted IPAs from jailbroken iOS devices using Frida.
 import argparse
 import getpass
 import os
+import posixpath
 import shutil
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from typing import List, Optional, Set
 
 import frida
 
 from .device import DeviceContext, connect_device
-from .dumper import FridaDumper
+from .dumper import AppInfo, FridaDumper
 from .builder import build_ipa
 from .diff import print_diff
 from .log import get_logger, setup_logging
@@ -34,6 +36,19 @@ from .utils import prompt_choice, sanitize_filename
 log = get_logger(__name__)
 
 
+def pause_seconds(value: str) -> float:
+    """Argparse validator for spawn pause duration."""
+    try:
+        seconds = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("pause must be a number between 0 and 20 seconds") from exc
+
+    if seconds < 0 or seconds > 20:
+        raise argparse.ArgumentTypeError("pause must be between 0 and 20 seconds")
+
+    return seconds
+
+
 # ============================================================================
 # CLI Argument Parsing
 # ============================================================================
@@ -46,7 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "target",
         nargs="?",
-        help="App name/bundle id for a running app (when -f/--pid is not used)",
+        help="App name/bundle id to extract (attach if running, otherwise spawn)",
     )
     parser.add_argument("-f", dest="spawn", help="Spawn an app by name or bundle id")
     parser.add_argument("--pid", type=int, help="Attach to an existing PID")
@@ -71,6 +86,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-resume",
         action="store_true",
         help="Do not resume a spawned process (useful for crashy apps)",
+    )
+    parser.add_argument(
+        "--pause",
+        type=pause_seconds,
+        default=0.0,
+        help="Keep a spawned app suspended for up to 20 seconds before resume",
     )
     parser.add_argument("-U", dest="usb", action="store_true", help="Use USB device")
     parser.add_argument("-H", dest="host", help="SSH host for the device")
@@ -112,28 +133,109 @@ def resolve_app(apps: List, target: str):
     """Find an app by identifier or name (case-insensitive)."""
     target_lower = target.lower()
     for app in apps:
-        if app.identifier == target or app.name == target:
+        identifier = getattr(app, "identifier", "") or ""
+        name = getattr(app, "name", "") or ""
+        if identifier == target or name == target:
             return app
-        name = app.name or ""
-        if app.identifier.lower() == target_lower or name.lower() == target_lower:
+        if identifier.lower() == target_lower or name.lower() == target_lower:
             return app
     return None
 
 
-def running_apps(apps: List, running_pids: Set[int]) -> List:
-    """Filter to only running apps."""
-    return [app for app in apps if getattr(app, "pid", 0) in running_pids]
+def sort_apps(apps: List, running_pids: Set[int]) -> List:
+    """Sort apps with running ones first, then by display name."""
+    return sorted(
+        apps,
+        key=lambda app: (
+            getattr(app, "pid", 0) not in running_pids,
+            (getattr(app, "name", "") or getattr(app, "identifier", "") or "").lower(),
+            (getattr(app, "identifier", "") or "").lower(),
+        ),
+    )
 
 
-def choose_running_app(apps: List):
-    """Display running apps and prompt user to select one."""
+def choose_app(apps: List, running_pids: Set[int]):
+    """Display installed apps and prompt user to select one."""
     if not apps:
-        raise RuntimeError("No running apps found.")
+        raise RuntimeError("No installed apps found.")
 
-    for idx, app in enumerate(apps, start=1):
+    ordered_apps = sort_apps(apps, running_pids)
+    for idx, app in enumerate(ordered_apps, start=1):
         name = app.name or app.identifier
-        print(f"{idx}) {name} ({app.identifier}) pid={app.pid}")
-    return prompt_choice(apps, "Select an app to extract: ")
+        pid = getattr(app, "pid", 0)
+        is_running = pid in running_pids
+        pid_label = pid if is_running else "-"
+        state = "running" if is_running else "installed"
+        print(f"{idx}) {name} ({app.identifier}) pid={pid_label} [{state}]")
+    return prompt_choice(ordered_apps, "Select an app to extract: ")
+
+
+def enumerate_apps(ctx: DeviceContext) -> List[AppInfo]:
+    """Enumerate apps using Frida and merge with a SpringBoard fallback."""
+    apps_by_id = {}
+    frida_count = 0
+    ls_count = 0
+
+    try:
+        for app in ctx.device.enumerate_applications():
+            identifier = getattr(app, "identifier", "") or ""
+            if not identifier:
+                continue
+            apps_by_id[identifier] = AppInfo(
+                identifier=identifier,
+                name=getattr(app, "name", "") or identifier,
+                pid=getattr(app, "pid", 0) or 0,
+            )
+            frida_count += 1
+    except Exception as exc:
+        log.debug(f"Frida application enumeration failed: {exc}")
+
+    helper_names = ("SpringBoard", "backboardd")
+    helper = None
+
+    try:
+        processes = ctx.device.enumerate_processes()
+    except Exception as exc:
+        log.debug(f"Failed to enumerate helper processes: {exc}")
+        processes = []
+
+    for helper_name in helper_names:
+        helper = next((proc for proc in processes if proc.name == helper_name), None)
+        if helper:
+            break
+
+    if helper:
+        helper_dumper = FridaDumper(ctx.device)
+        try:
+            helper_dumper.attach(helper.pid, retries=1, timeout=6.0)
+            for app in helper_dumper.list_installed_apps():
+                ls_count += 1
+                existing = apps_by_id.get(app.identifier)
+                if existing is None:
+                    apps_by_id[app.identifier] = app
+                elif app.name and (
+                    not existing.name or existing.name == existing.identifier
+                ):
+                    existing.name = app.name
+        except Exception as exc:
+            log.debug(f"LSApplicationWorkspace enumeration failed via {helper.name}: {exc}")
+        finally:
+            try:
+                helper_dumper.detach()
+            except Exception:
+                pass
+    else:
+        log.debug("No helper process found for LSApplicationWorkspace enumeration")
+
+    merged_apps = sort_apps(
+        list(apps_by_id.values()),
+        {app.pid for app in apps_by_id.values() if app.pid},
+    )
+    log.debug(
+        f"Application sources: frida={frida_count}, "
+        f"lsapplicationworkspace={ls_count}, merged={len(merged_apps)}"
+    )
+    return merged_apps
 
 
 # ============================================================================
@@ -162,6 +264,14 @@ class DownloadContext:
     ctx: DeviceContext
     attach_timeout: float
     transfer_config: TransferConfig
+
+
+@dataclass
+class AttachResult:
+    """Selection result for attach/spawn operations."""
+    identifier: Optional[str]
+    name: Optional[str]
+    spawned_pid: Optional[int] = None
 
 
 class BundleDownloader:
@@ -230,7 +340,8 @@ class BundleDownloader:
             dirs=bundle_dirs,
             progress=progress,
         )
-        ctx.ssh.download_file(remote_dump_path, local_decrypted, progress=progress)
+        if not os.path.exists(local_decrypted):
+            ctx.ssh.download_file(remote_dump_path, local_decrypted, progress=progress)
         progress.finish()
     
     def _download_via_frida(
@@ -268,13 +379,14 @@ class BundleDownloader:
                 sizes=bundle_sizes,
                 progress=progress,
             )
-            pull_file_via_frida(
-                dumper,
-                remote_dump_path,
-                local_decrypted,
-                size=dump_size,
-                progress=progress,
-            )
+            if not os.path.exists(local_decrypted):
+                pull_file_via_frida(
+                    dumper,
+                    remote_dump_path,
+                    local_decrypted,
+                    size=dump_size,
+                    progress=progress,
+                )
             progress.finish()
             
         except (frida.InvalidOperationError, frida.TransportError) as exc:
@@ -418,21 +530,30 @@ class BundleDownloader:
                 return True
         return False
 
+    def switch_to_transfer_process(self) -> bool:
+        """Public wrapper to switch transfer to a stable system process."""
+        return self._switch_to_transfer_process()
+
 
 # ============================================================================
 # Attachment Helpers
 # ============================================================================
 
-def spawn_fallback(dumper: FridaDumper, app, reason: str, resume: bool) -> bool:
+def spawn_fallback(
+    dumper: FridaDumper,
+    app,
+    reason: str,
+    _resume: bool,
+    _pause_before_resume: float,
+) -> Optional[int]:
     """Offer to spawn an app if attach fails."""
     if app and getattr(app, "identifier", None) and sys.stdin.isatty():
         log.warning(reason)
         answer = input(f"Spawn {app.identifier} instead? [y/N] ").strip().lower()
         if answer in {"y", "yes"}:
             log.info(f"Spawning {app.identifier}")
-            dumper.spawn(app.identifier, resume=resume)
-            return True
-    return False
+            return dumper.spawn(app.identifier, resume=False)
+    return None
 
 
 def attach_to_target(
@@ -444,17 +565,36 @@ def attach_to_target(
     running_pids: Set[int],
     attach_timeout: float,
 ):
-    """Attach or spawn based on CLI arguments. Returns (identifier, name)."""
-    resume = not args.no_resume
-    
+    """Attach or spawn based on CLI arguments."""
     if args.pid:
         return _attach_by_pid(
-            args.pid, apps, processes, running_pids, dumper, attach_timeout, resume
+            args.pid,
+            apps,
+            processes,
+            running_pids,
+            dumper,
+            attach_timeout,
+            not args.no_resume,
+            args.pause,
         )
     elif args.spawn:
-        return _spawn_app(args.spawn, apps, dumper, resume)
+        return _spawn_app(
+            args.spawn,
+            apps,
+            dumper,
+            not args.no_resume,
+            args.pause,
+        )
     else:
-        return _attach_running(args.target, apps, running_pids, dumper, attach_timeout, resume)
+        return _attach_running(
+            args.target,
+            apps,
+            running_pids,
+            dumper,
+            attach_timeout,
+            not args.no_resume,
+            args.pause,
+        )
 
 
 def _attach_by_pid(
@@ -465,6 +605,7 @@ def _attach_by_pid(
     dumper: FridaDumper,
     attach_timeout: float,
     resume: bool,
+    pause_before_resume: float,
 ):
     """Attach to a specific PID."""
     log.info(f"Attaching to PID {pid}")
@@ -481,22 +622,39 @@ def _attach_by_pid(
     try:
         dumper.attach(pid, retries=1, timeout=attach_timeout)
     except (frida.TransportError, frida.NotSupportedError, frida.OperationCancelledError) as exc:
-        if not (app_by_pid and spawn_fallback(dumper, app_by_pid, f"Attach failed: {exc}", resume)):
+        spawned_pid = (
+            app_by_pid
+            and spawn_fallback(
+                dumper,
+                app_by_pid,
+                f"Attach failed: {exc}",
+                resume,
+                pause_before_resume,
+            )
+        )
+        if not spawned_pid:
             raise
+        return AttachResult(identifier, name, spawned_pid=spawned_pid)
     
-    return identifier, name
+    return AttachResult(identifier, name)
 
 
-def _spawn_app(target: str, apps: List, dumper: FridaDumper, resume: bool):
+def _spawn_app(
+    target: str,
+    apps: List,
+    dumper: FridaDumper,
+    resume: bool,
+    pause_before_resume: float,
+):
     """Spawn an app by name or bundle ID."""
     app = resolve_app(apps, target)
     identifier = app.identifier if app else target
     name = app.name if app else None
     
     log.info(f"Spawning {identifier}")
-    dumper.spawn(identifier, resume=resume)
+    spawned_pid = dumper.spawn(identifier, resume=False)
     
-    return identifier, name
+    return AttachResult(identifier, name, spawned_pid=spawned_pid)
 
 
 def _attach_running(
@@ -506,31 +664,52 @@ def _attach_running(
     dumper: FridaDumper,
     attach_timeout: float,
     resume: bool,
+    pause_before_resume: float,
 ):
-    """Attach to a running app."""
+    """Attach to a running app or spawn an installed one."""
     if target:
         app = resolve_app(apps, target)
-        if not app or app.pid not in running_pids:
-            raise SystemExit(f"App '{target}' is not running. Use -f to spawn it.")
+        if not app:
+            raise SystemExit(f"App '{target}' was not found in the installed app list.")
     else:
-        available = running_apps(apps, running_pids)
-        if not available:
-            raise SystemExit("No running apps found. Use -f to spawn the app.")
-        app = choose_running_app(available)
-    
+        if not apps:
+            raise SystemExit("No installed apps found.")
+        app = choose_app(apps, running_pids)
+
+    if app.pid not in running_pids:
+        log.info(f"{app.identifier} is not running; spawning it")
+        spawned_pid = dumper.spawn(app.identifier, resume=False)
+        return AttachResult(app.identifier, app.name, spawned_pid=spawned_pid)
+
     name = app.name or app.identifier
     log.info(f"Attaching to {name} (pid {app.pid})")
     
     try:
         dumper.attach(app.pid, retries=1, timeout=attach_timeout)
     except (frida.TransportError, frida.OperationCancelledError) as exc:
-        if not spawn_fallback(dumper, app, f"Attach timed out: {exc}", resume):
+        spawned_pid = spawn_fallback(
+            dumper,
+            app,
+            f"Attach timed out: {exc}",
+            resume,
+            pause_before_resume,
+        )
+        if not spawned_pid:
             raise
+        return AttachResult(app.identifier, app.name, spawned_pid=spawned_pid)
     except frida.NotSupportedError as exc:
-        if not spawn_fallback(dumper, app, f"Attach not supported: {exc}", resume):
+        spawned_pid = spawn_fallback(
+            dumper,
+            app,
+            f"Attach not supported: {exc}",
+            resume,
+            pause_before_resume,
+        )
+        if not spawned_pid:
             raise
+        return AttachResult(app.identifier, app.name, spawned_pid=spawned_pid)
     
-    return app.identifier, app.name
+    return AttachResult(app.identifier, app.name)
 
 
 # ============================================================================
@@ -555,6 +734,8 @@ def main() -> None:
 
     if args.spawn and args.pid:
         raise SystemExit("Choose either -f or --pid, not both.")
+    if args.no_resume and args.pause > 0:
+        raise SystemExit("Choose either --no-resume or --pause, not both.")
 
     ssh_config = get_ssh_config(args)
     use_usb = args.usb or not args.host
@@ -568,15 +749,15 @@ def main() -> None:
     try:
         _print_connection_info(ctx, use_usb)
         
-        apps = ctx.device.enumerate_applications()
         processes = _safe_enumerate_processes(ctx.device)
         running_pids = {proc.pid for proc in processes}
+        apps = enumerate_apps(ctx)
         attach_timeout = 6.0
         
         log.debug(f"Found {len(apps)} apps, {len(processes)} processes")
 
         try:
-            selected_identifier, selected_name = attach_to_target(
+            attach_result = attach_to_target(
                 args, ctx, dumper, apps, processes, running_pids, attach_timeout
             )
         except frida.TransportError:
@@ -591,6 +772,10 @@ def main() -> None:
                 "Frida could not attach to the running process. "
                 "Some apps block attach; try `-f` to spawn instead."
             )
+
+        selected_identifier = attach_result.identifier
+        selected_name = attach_result.name
+        spawned_pid = attach_result.spawned_pid
 
         # Get bundle info and prepare paths
         info = dumper.get_bundle_info()
@@ -610,9 +795,18 @@ def main() -> None:
             raise SystemExit("Unable to resolve bundle path or executable name.")
         
         dump_dir = bundle_id or sanitize_filename(app_name)
-        remote_dump_path = f"/tmp/frida-ios-dump-ng/{dump_dir}/{executable_name}.decrypted"
+        remote_tmp_root = dumper.get_temp_path()
+        if not remote_tmp_root:
+            raise SystemExit("Unable to resolve a writable temporary directory on the device.")
+        remote_dump_path = posixpath.join(
+            remote_tmp_root,
+            "frida-ios-dump-ng",
+            dump_dir,
+            f"{executable_name}.decrypted",
+        )
 
         _print_extraction_info(bundle_id, bundle_path, executable_name, output_path)
+        log.info(f"Remote temp path: {remote_dump_path}")
 
         # Dump the decrypted binary
         log.info("Dumping decrypted binary via Frida...")
@@ -645,8 +839,34 @@ def main() -> None:
             local_bundle_dir = os.path.join(tmpdir, os.path.basename(bundle_path))
             local_decrypted = os.path.join(tmpdir, f"{executable_name}.decrypted")
 
+            if spawned_pid is not None:
+                log.info("Downloading decrypted binary while the spawned app is still suspended...")
+                dump_stat = dumper.stat_path(remote_dump_path)
+                dump_size = int(dump_stat.get("size", 0)) if dump_stat.get("exists") else None
+                pull_file_via_frida(
+                    dumper,
+                    remote_dump_path,
+                    local_decrypted,
+                    size=dump_size,
+                )
+
+                if not ctx.ssh and downloader.switch_to_transfer_process():
+                    log.info("Transfer switched to a stable system process before resuming the app")
+
+                if not args.no_resume:
+                    if args.pause > 0:
+                        log.info(
+                            f"Keeping {selected_identifier or selected_name or 'app'} "
+                            f"suspended for {args.pause:g}s before resume"
+                        )
+                        time.sleep(args.pause)
+                    dumper.resume(spawned_pid)
+
             downloader.download_bundle(
-                bundle_path, local_bundle_dir, remote_dump_path, local_decrypted
+                bundle_path,
+                local_bundle_dir,
+                remote_dump_path,
+                local_decrypted,
             )
 
             # Replace binary with decrypted version

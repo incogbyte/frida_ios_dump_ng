@@ -332,6 +332,120 @@ function getSandboxPath() {
   return getEnvVar('HOME');
 }
 
+function getTemporaryPath() {
+  if (tryLoadObjC()) {
+    try {
+      var env = ObjC.classes.NSProcessInfo.processInfo().environment();
+      var tmpdir = env.objectForKey_('TMPDIR');
+      if (tmpdir) {
+        return tmpdir.toString();
+      }
+      var home = env.objectForKey_('HOME');
+      if (home) {
+        return home.toString() + '/tmp';
+      }
+    } catch (e) {
+      // Ignore and fall back.
+    }
+  }
+
+  var envTmp = getEnvVar('TMPDIR');
+  if (envTmp) {
+    return envTmp;
+  }
+  var envHome = getEnvVar('HOME');
+  if (envHome) {
+    return envHome + '/tmp';
+  }
+  return '/tmp';
+}
+
+function callIfAvailable(obj, methodName) {
+  if (!obj) {
+    return null;
+  }
+  var method = obj[methodName];
+  if (typeof method !== 'function') {
+    return null;
+  }
+  return method.call(obj);
+}
+
+function getProxyString(proxy, methodNames) {
+  for (var i = 0; i < methodNames.length; i++) {
+    try {
+      var value = callIfAvailable(proxy, methodNames[i]);
+      if (value !== null && value !== undefined) {
+        var text = value.toString();
+        if (text.length > 0) {
+          return text;
+        }
+      }
+    } catch (e) {
+      // Ignore and try next accessor.
+    }
+  }
+
+  return null;
+}
+
+function listInstalledApps() {
+  ensureObjCAvailable();
+
+  var workspaceClass = ObjC.classes.LSApplicationWorkspace;
+  if (!workspaceClass) {
+    throw new Error('LSApplicationWorkspace is unavailable.');
+  }
+
+  var workspace = workspaceClass.defaultWorkspace();
+  var proxies = null;
+
+  if (typeof workspace.allInstalledApplications === 'function') {
+    proxies = workspace.allInstalledApplications();
+  } else if (typeof workspace.allApplications === 'function') {
+    proxies = workspace.allApplications();
+  } else if (typeof workspace.installedApplications === 'function') {
+    var identifiers = workspace.installedApplications();
+    var legacyResults = [];
+    for (var j = 0; j < identifiers.count(); j++) {
+      var bundleId = identifiers.objectAtIndex_(j).toString();
+      legacyResults.push({
+        identifier: bundleId,
+        name: bundleId
+      });
+    }
+    return legacyResults;
+  } else {
+    throw new Error('No supported LSApplicationWorkspace enumeration API is available.');
+  }
+
+  var results = [];
+  for (var i = 0; i < proxies.count(); i++) {
+    var proxy = proxies.objectAtIndex_(i);
+    var identifier = getProxyString(proxy, [
+      'applicationIdentifier',
+      'bundleIdentifier'
+    ]);
+    if (!identifier) {
+      continue;
+    }
+
+    var name = getProxyString(proxy, [
+      'localizedName',
+      'localizedShortName',
+      'itemName',
+      'bundleExecutable'
+    ]) || identifier;
+
+    results.push({
+      identifier: identifier,
+      name: name
+    });
+  }
+
+  return results;
+}
+
 // ==================== Mach-O Parsing ====================
 
 function readU64Number(ptrValue) {
@@ -645,6 +759,8 @@ function removePath(path) {
 rpc.exports = {
   getbundleinfo: getBundleInfo,
   getsandboxpath: getSandboxPath,
+  gettemppath: getTemporaryPath,
+  listinstalledapps: listInstalledApps,
   dumpexecutable: dumpExecutable,
   listfiles: listFiles,
   statpath: statPath,
