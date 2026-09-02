@@ -6,6 +6,9 @@ Pull a decrypted IPA from a jailbroken device and extract `.ipa` files from jail
 > Thanks to [AloneMonkey](https://github.com/AloneMonkey) for the inspiration and the original tool and [Frida](https://frida.re/) for the amazing framework.
 
 ## Features
+- **Installed App Discovery**: Merges Frida application enumeration with an `LSApplicationWorkspace` fallback so more installed apps show up in the selection menu.
+- **Safer Spawn Workflow**: When the target is not running, the tool can spawn it, dump the decrypted binary first, and only then resume the app.
+- **RASP-Friendly Pause Window**: Delay `resume` for up to 20 seconds with `--pause` to buy time for hooks or manual preparation.
 - **Metadata Analysis**: Extracts Info.plist, entitlements, and provisioning profiles (`--metadata`).
 - **Full Data Extraction**: Dumps not just the binary but the entire app data container (`--app-data`).
 - **IPA Diff**: Compare two IPA versions to see file changes, permission updates, and entitlement differences (`--diff`).
@@ -72,17 +75,20 @@ options:
 
 ```bash
 
-python3 extract.py
+python3 extract.py -U
 Connection: USB
 Transfer: Frida RPC
-1) Notes (com.apple.mobilenotes) pid=5877
-2) Maps (com.apple.Maps) pid=5181
-3) App Store (com.apple.AppStore) pid=5195
-4) Safari (com.apple.mobilesafari) pid=3048
-5) WhatsApp (net.whatsapp.WhatsApp) pid=- [installed]
-Select an app to extract: 
+1) Calendar (com.apple.mobilecal) pid=1303 [running]
+2) Files (com.apple.DocumentsApp) pid=799 [running]
+3) Safari (com.apple.mobilesafari) pid=798 [running]
+4) TrollStore (com.opa334.TrollStore) pid=800 [running]
+5) App Store (com.apple.AppStore) pid=- [installed]
+6) Ingresso Simples (com.fsnetwork.ingressosimples) pid=- [installed]
+Select an app to extract: 6
 
 ```
+
+The interactive selector expects the entry number, not the bundle id string.
 
 
 ### Basic Extraction
@@ -92,6 +98,12 @@ python3 extract.py <app.bundle.name>
 ```
 
 If the app is not running, the tool now spawns it automatically after selection or name resolution.
+
+Example:
+
+```bash
+python3 extract.py -U com.sympla.tickets
+```
 
 ### Other Commands
 
@@ -109,6 +121,13 @@ For spawned apps, the tool now keeps the process suspended long enough to dump t
 ```bash
 python3 extract.py -U --pause 10 com.fsnetwork.ingressosimples
 ```
+
+Notes:
+
+- `--pause` only applies when the tool needs to `spawn` the target.
+- Valid range: `0` to `20` seconds.
+- `--pause` cannot be combined with `--no-resume`.
+- On Frida RPC transfers, the tool tries to switch file transfer to a stable system process before resuming the protected app.
 
 #### 2. Full Data Extraction (`--app-data`)
 Extracts the IPA **and** the app's data container (Documents, Library, etc.). Useful for forensic analysis or backups.
@@ -128,11 +147,17 @@ python3 extract.py --diff v1.0.ipa v1.1.ipa
 
 
 #### 5. SSH Transfer (Faster)
-Use SSH/SFTP for file transfer while keeping Frida over USB.
+Use SSH/SFTP for file transfer while keeping Frida over USB. This is also the most reliable mode for apps that exit quickly after launch.
 
 ```bash
 # Connect via USB for Frida, but use SSH (192.168.1.13) for data transfer
 python3 extract.py -U -f com.example.app -H 192.168.1.13 -u mobile -p alpine
+```
+
+For RASP-heavy apps:
+
+```bash
+python3 extract.py -U -H 192.168.1.13 -u mobile -p alpine --pause 20 com.sympla.tickets
 ```
 
 ### Logging Options
@@ -165,5 +190,8 @@ python3 extract.py -U -f com.example.app -vv --log-file dump.log
 ## Troubleshooting
 
 - **Frida attach timed out**: Use `-f` to spawn the app instead of attaching to a running one.
+- **App not found in the installed app list**: Double-check the bundle id. For example, `com.sympla.tickets` is different from `com.sympla.ticket`.
+- **Interactive selection says `Invalid selection`**: Enter the menu number, not the bundle id string.
+- **App exits right after launch**: Try `--pause 20`. If the bundle transfer is still unstable, use SSH transfer with `-H/-u/-p`.
 - **Connection refused**: Ensure `frida-server` is running on the device.
 - **SSH errors**: Check if you can SSH into the device manually (`ssh mobile@IP`). If using a different port (e.g., 2222), specify it with `-P 2222`.
